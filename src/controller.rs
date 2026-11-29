@@ -43,21 +43,21 @@ impl Controller {
         self.opened = true;
     }
 
-    pub fn request_hide(&mut self, now: Instant, animation_ms: i32) {
+    pub fn request_hide(&mut self, now: Instant, animation: Duration) {
         if !self.opened {
             self.hide_at = None;
             self.mapped = false;
             return;
         }
         self.opened = false;
-        self.hide_at = Some(now + Duration::from_millis(animation_ms.max(0) as u64) + HIDE_MARGIN);
+        self.hide_at = Some(now + animation + HIDE_MARGIN);
     }
 
     /// Visibility is not consulted: `opened` is the authority, and the two
     /// differ for as long as the close animation is playing.
-    pub fn toggle(&mut self, now: Instant, animation_ms: i32) {
+    pub fn toggle(&mut self, now: Instant, animation: Duration) {
         if self.opened {
-            self.request_hide(now, animation_ms);
+            self.request_hide(now, animation);
         } else {
             self.show();
         }
@@ -88,10 +88,10 @@ mod tests {
     fn toggle_opens_then_closes_after_animation() {
         let t0 = Instant::now();
         let mut c = Controller::default();
-        c.toggle(t0, 180);
+        c.toggle(t0, Duration::from_millis(180));
         assert!(c.opened() && c.mapped());
 
-        c.toggle(t0, 180);
+        c.toggle(t0, Duration::from_millis(180));
         assert!(!c.opened());
         assert!(c.mapped(), "stays mapped while the close animation plays");
         c.tick(t0 + Duration::from_millis(209));
@@ -105,7 +105,7 @@ mod tests {
         let t0 = Instant::now();
         let mut c = Controller::default();
         c.show();
-        c.request_hide(t0, 100);
+        c.request_hide(t0, Duration::from_millis(100));
         c.show();
         c.tick(t0 + Duration::from_secs(5));
         assert!(c.opened() && c.mapped());
@@ -116,9 +116,9 @@ mod tests {
         let t0 = Instant::now();
         let mut c = Controller::default();
         c.show();
-        c.request_hide(t0, 100);
+        c.request_hide(t0, Duration::from_millis(100));
         // A second hide during the animation: already closing, unmap now.
-        c.request_hide(t0, 100);
+        c.request_hide(t0, Duration::from_millis(100));
         assert!(!c.mapped());
         assert_eq!(c.deadline(), None);
     }
@@ -128,7 +128,7 @@ mod tests {
         let t0 = Instant::now();
         let mut c = Controller::default();
         c.show();
-        c.request_hide(t0, 0);
+        c.request_hide(t0, Duration::ZERO);
         assert_eq!(c.deadline(), Some(t0 + HIDE_MARGIN));
     }
 
@@ -138,7 +138,7 @@ mod tests {
         c.show();
         c.surface_lost();
         assert!(!c.opened() && !c.mapped());
-        c.toggle(Instant::now(), 10);
+        c.toggle(Instant::now(), Duration::from_millis(10));
         assert!(c.opened(), "a lost surface can be shown again");
     }
 }

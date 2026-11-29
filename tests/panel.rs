@@ -190,28 +190,28 @@ fn rename_by_right_click_and_keyboard() {
     }
     st.key(Key::Enter, Mods::NONE, "\r");
     assert_eq!(st.panel.renaming(), None);
-    assert_eq!(st.panel.tabs().label(0), "1: logs");
+    assert_eq!(st.panel.tabs().label(0).as_deref(), Some("1: logs"));
 
     // Escape cancels.
     st.key(Key::Char('e'), Mods::ctrl_shift(), "E");
     assert_eq!(st.panel.renaming(), Some(0));
     st.key(Key::Char('x'), Mods::NONE, "x");
     st.key(Key::Escape, Mods::NONE, "");
-    assert_eq!(st.panel.tabs().label(0), "1: logs");
+    assert_eq!(st.panel.tabs().label(0).as_deref(), Some("1: logs"));
 
     // Clicking the terminal keeps the edit, as losing focus does.
     st.key(Key::Char('e'), Mods::ctrl_shift(), "E");
     st.key(Key::Char('y'), Mods::NONE, "y");
     let t = centre(st.panel.layout(now).term);
     st.click(PointerButton::Left, t.0, t.1);
-    assert_eq!(st.panel.tabs().label(0), "1: y");
+    assert_eq!(st.panel.tabs().label(0).as_deref(), Some("1: y"));
 
     // An empty name follows the program's title again.
     st.feed(b"\x1b]0;make\x07");
     st.key(Key::Char('e'), Mods::ctrl_shift(), "E");
     st.key(Key::Backspace, Mods::NONE, "");
     st.key(Key::Enter, Mods::NONE, "");
-    assert_eq!(st.panel.tabs().label(0), "1: make");
+    assert_eq!(st.panel.tabs().label(0).as_deref(), Some("1: make"));
 }
 
 #[test]
@@ -474,7 +474,7 @@ fn the_last_programs_exit_gives_a_fresh_tab_and_hides() {
 fn titles_label_tabs() {
     let mut st = stage();
     st.feed(b"\x1b]2;~/src\x07");
-    assert_eq!(st.panel.tabs().label(0), "1: ~/src");
+    assert_eq!(st.panel.tabs().label(0).as_deref(), Some("1: ~/src"));
     assert_eq!(st.panel.tabs().active().title(), "~/src");
 }
 

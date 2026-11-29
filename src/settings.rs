@@ -85,6 +85,13 @@ pub struct Values {
     pub move_tab_right_keys: String,
 }
 
+impl Values {
+    /// How long the dropdown takes to slide open or closed.
+    pub fn animation(&self) -> Duration {
+        Duration::from_millis(u64::try_from(self.animation_ms).unwrap_or(0))
+    }
+}
+
 impl Default for Values {
     fn default() -> Self {
         Self {

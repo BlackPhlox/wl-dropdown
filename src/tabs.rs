@@ -10,6 +10,15 @@ pub trait TabSession {
     /// The name the user gave the tab; empty means follow the program's title.
     fn custom_title(&self) -> &str;
     fn set_custom_title(&mut self, title: String);
+
+    /// The tab's name without its number: the user's name if one was given,
+    /// otherwise the program's title, otherwise "Shell".
+    fn display_name(&self) -> &str {
+        [self.custom_title(), self.title()]
+            .into_iter()
+            .find(|t| !t.is_empty())
+            .unwrap_or("Shell")
+    }
 }
 
 /// There is always at least one tab.
@@ -125,14 +134,12 @@ impl<S: TabSession> Tabs<S> {
     }
 
     /// Switching wraps around.
-    #[allow(clippy::should_implement_trait)]
-    pub fn previous(&mut self) -> bool {
+    pub fn select_previous(&mut self) -> bool {
         let len = self.sessions.len();
         self.set_active((self.active + len - 1) % len)
     }
 
-    #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> bool {
+    pub fn select_next(&mut self) -> bool {
         let len = self.sessions.len();
         self.set_active((self.active + 1) % len)
     }
@@ -147,31 +154,22 @@ impl<S: TabSession> Tabs<S> {
         self.move_tab(self.active, self.active + 1)
     }
 
-    /// The tab's name without its number: the user's name if one was given,
-    /// otherwise the program's title, otherwise "Shell".
-    pub fn name(&self, index: usize) -> String {
-        let Some(s) = self.sessions.get(index) else {
-            return String::new();
-        };
-        if !s.custom_title().is_empty() {
-            s.custom_title().to_owned()
-        } else if !s.title().is_empty() {
-            s.title().to_owned()
-        } else {
-            "Shell".to_owned()
-        }
+    /// The tab's name without its number; see [`TabSession::display_name`].
+    pub fn name(&self, index: usize) -> Option<&str> {
+        self.sessions.get(index).map(TabSession::display_name)
     }
 
     /// The label shown on the tab: "1: name".
-    pub fn label(&self, index: usize) -> String {
-        if index >= self.sessions.len() {
-            return String::new();
-        }
-        format!("{}: {}", index + 1, self.name(index))
+    pub fn label(&self, index: usize) -> Option<String> {
+        self.name(index)
+            .map(|name| format!("{}: {name}", index + 1))
     }
 
-    pub fn labels(&self) -> Vec<String> {
-        (0..self.sessions.len()).map(|i| self.label(i)).collect()
+    pub fn labels(&self) -> impl Iterator<Item = String> + '_ {
+        self.sessions
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!("{}: {}", i + 1, s.display_name()))
     }
 
     /// An empty name drops the user's name and goes back to the program's
@@ -179,11 +177,13 @@ impl<S: TabSession> Tabs<S> {
     /// unchanged must not pin the program's title in place of the live one.
     pub fn rename(&mut self, index: usize, name: &str) -> bool {
         let trimmed = name.trim();
-        if index >= self.sessions.len() || trimmed == self.name(index) {
-            return false;
+        match self.sessions.get_mut(index) {
+            Some(s) if trimmed != s.display_name() => {
+                s.set_custom_title(trimmed.to_owned());
+                true
+            }
+            _ => false,
         }
-        self.sessions[index].set_custom_title(trimmed.to_owned());
-        true
     }
 }
 
@@ -288,9 +288,9 @@ pub(crate) mod tests {
     fn switching_wraps_moving_does_not() {
         let mut t = tabs(3);
         t.set_active(0);
-        t.previous();
+        t.select_previous();
         assert_eq!(t.active_index(), 2);
-        t.next();
+        t.select_next();
         assert_eq!(t.active_index(), 0);
 
         assert!(!t.move_active_left());
@@ -304,20 +304,20 @@ pub(crate) mod tests {
     #[test]
     fn single_tab_switching_is_a_no_op() {
         let mut t = tabs(1);
-        assert!(!t.next());
-        assert!(!t.previous());
+        assert!(!t.select_next());
+        assert!(!t.select_previous());
     }
 
     #[test]
     fn names_and_labels() {
         let mut t = tabs(2);
-        assert_eq!(t.label(0), "1: Shell");
+        assert_eq!(t.label(0).as_deref(), Some("1: Shell"));
         t.get_mut(1).unwrap().title = "~/src".into();
         assert_eq!(
-            t.labels(),
+            t.labels().collect::<Vec<_>>(),
             vec!["1: Shell".to_owned(), "2: ~/src".to_owned()]
         );
-        assert_eq!(t.label(5), "");
+        assert_eq!(t.label(5), None);
     }
 
     #[test]
@@ -328,11 +328,19 @@ pub(crate) mod tests {
         assert!(!t.rename(0, " vim "));
         assert_eq!(t.get(0).unwrap().custom, "");
         assert!(t.rename(0, "  build  "));
-        assert_eq!(t.name(0), "build");
+        assert_eq!(t.name(0), Some("build"));
         t.get_mut(0).unwrap().title = "make".into();
-        assert_eq!(t.name(0), "build", "a custom name wins over the title");
+        assert_eq!(
+            t.name(0),
+            Some("build"),
+            "a custom name wins over the title"
+        );
         assert!(t.rename(0, ""));
-        assert_eq!(t.name(0), "make", "an empty name follows the title again");
+        assert_eq!(
+            t.name(0),
+            Some("make"),
+            "an empty name follows the title again"
+        );
         assert!(!t.rename(3, "x"));
     }
 }

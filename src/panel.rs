@@ -63,6 +63,7 @@ const MENU_WIDTH: f64 = 190.0;
 const MENU_ITEM_H: f64 = 24.0;
 const MENU_PAD: f64 = 4.0;
 const MENU_TEXT_PX: f64 = 12.0;
+const MENU_HEIGHT: f64 = MENU_PAD * 2.0 + MENU_ITEM_H * MenuItem::ALL.len() as f64;
 
 const SELECTION: Rgba = Rgba::new(0x88, 0xc0, 0xd0, 0.4);
 const CURSOR_ALPHA: f32 = 180.0 / 255.0;
@@ -465,11 +466,7 @@ impl Panel {
 
     fn sync_slide(&mut self, now: Instant) {
         let target = if self.controller.opened() { 1.0 } else { 0.0 };
-        self.slide.retarget(
-            target,
-            now,
-            Duration::from_millis(self.values.animation_ms.max(0) as u64),
-        );
+        self.slide.retarget(target, now, self.values.animation());
         self.dirty = true;
     }
 
@@ -480,12 +477,12 @@ impl Panel {
 
     pub fn hide(&mut self, now: Instant) {
         self.menu = None;
-        self.controller.request_hide(now, self.values.animation_ms);
+        self.controller.request_hide(now, self.values.animation());
         self.sync_slide(now);
     }
 
     pub fn toggle(&mut self, now: Instant) {
-        self.controller.toggle(now, self.values.animation_ms);
+        self.controller.toggle(now, self.values.animation());
         self.sync_slide(now);
     }
 
@@ -552,7 +549,7 @@ impl Panel {
             if now >= at {
                 self.tabs.active_mut().scroll_lines(-dir);
                 if let Some(pos) = self.pointer {
-                    self.update_selection(pos);
+                    self.update_selection(pos, now);
                 }
                 self.autoscroll = Some((dir, now + AUTOSCROLL));
                 self.sync_scrollbar(now);
@@ -598,16 +595,15 @@ impl Panel {
         let mut s = Session::new(id, self.sink.clone(), request);
         // Start immediately when the size is known.
         if let Some(size) = self.grid_size() {
-            self.start(&mut s, size);
+            fit_session(
+                &mut s,
+                size,
+                self.cell_px(),
+                self.spawner,
+                &self.values.shell_program,
+            );
         }
         s
-    }
-
-    fn start(&self, s: &mut Session, size: GridSize) {
-        match self.spawner {
-            Spawner::Pty => s.start(size, self.cell_px(), &self.values.shell_program),
-            Spawner::Headless => s.start_headless(size),
-        }
     }
 
     fn cell_px(&self) -> (u16, u16) {
@@ -673,19 +669,7 @@ impl Panel {
         }
         // Size the newly active terminal to the current area at once.
         if let Some(size) = self.grid_size() {
-            let px = self.cell_px();
-            let active = self.tabs.active_index();
-            let spawner = self.spawner;
-            let shell = self.values.shell_program.clone();
-            let s = self.tabs.get_mut(active).unwrap();
-            if s.started() {
-                s.resize(size, px);
-            } else {
-                match spawner {
-                    Spawner::Pty => s.start(size, px, &shell),
-                    Spawner::Headless => s.start_headless(size),
-                }
-            }
+            self.apply_grid(size);
         }
         self.ensure_tab_visible(self.tabs.active_index());
         self.sync_scrollbar(now);
@@ -812,20 +796,16 @@ impl Panel {
         }
     }
 
+    /// Sizes the active session to `size`, starting it if it has not run.
     fn apply_grid(&mut self, size: GridSize) {
         let px = self.cell_px();
-        let spawner = self.spawner;
-        let shell = self.values.shell_program.clone();
-        let s = self.tabs.active_mut();
-        if s.started() {
-            s.resize(size, px);
-        } else {
-            s.resize(size, px);
-            match spawner {
-                Spawner::Pty => s.start(size, px, &shell),
-                Spawner::Headless => s.start_headless(size),
-            }
-        }
+        fit_session(
+            self.tabs.active_mut(),
+            size,
+            px,
+            self.spawner,
+            &self.values.shell_program,
+        );
         self.dirty = true;
     }
 
@@ -908,10 +888,10 @@ impl Panel {
             Some(r) if r.index == index => {
                 (self.fonts.measure(&r.editor.text(), TAB_LABEL_PX) + 2.0).max(RENAME_MIN_W)
             }
-            _ => {
-                let label = self.tabs.label(index);
-                self.fonts.measure(&label, TAB_LABEL_PX)
-            }
+            _ => match self.tabs.label(index) {
+                Some(label) => self.fonts.measure(&label, TAB_LABEL_PX),
+                None => 0.0,
+            },
         };
         label_w + TAB_CLOSE_W + TAB_PAD
     }
@@ -921,10 +901,7 @@ impl Panel {
             let (pw, _) = self.panel_size();
             (pw - GEAR_RIGHT - BUTTON_W - FLICK_RIGHT - FLICK_LEFT).max(0.0)
         };
-        let mut x = 0.0;
-        for i in 0..index {
-            x += self.tab_width(i) + TAB_SPACING;
-        }
+        let x: f64 = (0..index).map(|i| self.tab_width(i) + TAB_SPACING).sum();
         let w = if index < self.tabs.len() {
             self.tab_width(index)
         } else {
@@ -1005,10 +982,20 @@ impl Panel {
 
     /// The open menu's rectangle, in surface coordinates.
     pub fn menu_rect(&mut self, now: Instant) -> Option<RectF> {
+        self.menu?;
+        let panel = self.layout(now).panel;
+        self.menu_rect_in(panel)
+    }
+
+    /// The open menu's rectangle for a panel at `panel`.
+    fn menu_rect_in(&self, panel: RectF) -> Option<RectF> {
         let (mx, my) = self.menu?;
-        let p = self.layout(now).panel;
-        let h = MENU_PAD * 2.0 + MENU_ITEM_H * MenuItem::ALL.len() as f64;
-        Some(RectF::new(p.x + mx, p.y + my, MENU_WIDTH, h))
+        Some(RectF::new(
+            panel.x + mx,
+            panel.y + my,
+            MENU_WIDTH,
+            MENU_HEIGHT,
+        ))
     }
 
     fn menu_item_rect(menu: RectF, index: usize) -> RectF {
@@ -1031,9 +1018,8 @@ impl Panel {
     /// clipped by the surface or drawn over the backdrop.
     fn open_menu(&mut self, x: f64, y: f64, now: Instant) {
         let p = self.layout(now).panel;
-        let h = MENU_PAD * 2.0 + MENU_ITEM_H * MenuItem::ALL.len() as f64;
         let mx = (x - p.x).min(p.w - MENU_WIDTH - 4.0).max(4.0);
-        let my = (y - p.y).min(p.h - h - 4.0).max(4.0);
+        let my = (y - p.y).min(p.h - MENU_HEIGHT - 4.0).max(4.0);
         self.menu = Some((mx, my));
         self.dirty = true;
     }
@@ -1054,17 +1040,17 @@ impl Panel {
     }
 
     pub fn hit(&mut self, x: f64, y: f64, now: Instant) -> Target {
+        let l = self.layout(now);
         // The menu sits above everything.
-        if let Some(menu) = self.menu_rect(now) {
+        if let Some(menu) = self.menu_rect_in(l.panel) {
             if menu.contains(x, y) {
                 return MenuItem::ALL
-                    .iter()
+                    .into_iter()
                     .enumerate()
-                    .find(|(i, _)| Self::menu_item_rect(menu, *i).contains(x, y))
-                    .map_or(Target::Menu, |(_, item)| Target::MenuItem(*item));
+                    .find(|&(i, _)| Self::menu_item_rect(menu, i).contains(x, y))
+                    .map_or(Target::Menu, |(_, item)| Target::MenuItem(item));
             }
         }
-        let l = self.layout(now);
         if !l.panel.contains(x, y) {
             return Target::Backdrop;
         }
@@ -1214,8 +1200,7 @@ impl Panel {
         (s.viewport_point(col, row), side)
     }
 
-    fn update_selection(&mut self, pos: (f64, f64)) {
-        let now = Instant::now();
+    fn update_selection(&mut self, pos: (f64, f64), now: Instant) {
         let (p, side) = self.selection_point(pos.0, pos.1, now);
         self.tabs.active_mut().update_selection(p, side);
         self.dirty = true;
@@ -1264,7 +1249,7 @@ impl Panel {
                 }
             }
             Some(Grab::Select) => {
-                self.update_selection((x, y));
+                self.update_selection((x, y), now);
                 // Auto-scroll while dragging past the top or bottom edge.
                 let (_, _, rect) = self.term_origin(now);
                 let dir = if y < rect.y {
@@ -1436,7 +1421,7 @@ impl Panel {
                 }
             }
             Some(Grab::Select) if button == PointerButton::Left => {
-                self.update_selection((x, y));
+                self.update_selection((x, y), now);
                 self.stop_autoscroll();
                 self.grab = None;
             }
@@ -1513,10 +1498,10 @@ impl Panel {
     // ── Rename ──────────────────────────────────────────────────────
 
     pub fn start_rename(&mut self, index: usize) {
-        if index >= self.tabs.len() {
+        let Some(name) = self.tabs.name(index) else {
             return;
-        }
-        let editor = LineEdit::new(&self.tabs.name(index));
+        };
+        let editor = LineEdit::new(name);
         self.rename = Some(Rename { index, editor });
         self.ensure_tab_visible(index);
         self.dirty = true;
@@ -1549,8 +1534,8 @@ impl Panel {
         // wins over the fixed ones below.
         if let Some(action) = self.shortcuts.action_for(press) {
             let changed = match action {
-                TabAction::Previous => self.tabs.previous(),
-                TabAction::Next => self.tabs.next(),
+                TabAction::Previous => self.tabs.select_previous(),
+                TabAction::Next => self.tabs.select_next(),
                 TabAction::MoveLeft => self.tabs.move_active_left(),
                 TabAction::MoveRight => self.tabs.move_active_right(),
             };
@@ -1636,7 +1621,7 @@ impl Panel {
             self.draw_terminal(c, &l);
             self.draw_scrollbar(c, &l, now);
             self.draw_tabbar(c, &l);
-            self.draw_menu(c, now);
+            self.draw_menu(c, &l);
         });
     }
 
@@ -1668,14 +1653,13 @@ impl Panel {
             if !has_text && bg == default_bg && !cell.flags.intersects(Flags::ALL_UNDERLINES) {
                 continue;
             }
-            let mut chars = vec![cell.c];
-            if let Some(zw) = cell.zerowidth() {
-                chars.extend_from_slice(zw);
-            }
             cells.push(VisibleCell {
                 col: item.point.column.0,
                 row: (item.point.line.0 + offset) as usize,
-                chars,
+                c: cell.c,
+                // Empty unless the cell carries combining marks, and an empty
+                // Vec does not allocate.
+                zerowidth: cell.zerowidth().map(<[char]>::to_vec).unwrap_or_default(),
                 fg,
                 bg,
                 flags: cell.flags,
@@ -1705,9 +1689,8 @@ impl Panel {
     fn draw_terminal(&mut self, c: &mut Canvas, l: &Layout) {
         let m = self.metrics;
         let px_em = pt_to_px(self.values.font_size);
-        let palette = self.palette.clone();
-        let default_bg = palette.background;
-        let default_fg = palette.foreground;
+        let default_bg = self.palette.background;
+        let default_fg = self.palette.foreground;
         let cursor_on = self.cursor_on;
 
         let Visible {
@@ -1754,7 +1737,7 @@ impl Panel {
                 };
                 let color = Rgba::opaque(cell.fg);
                 if !cell.flags.contains(Flags::HIDDEN) {
-                    for &ch in &cell.chars {
+                    for ch in std::iter::once(cell.c).chain(cell.zerowidth.iter().copied()) {
                         if ch == ' ' || ch == '\0' {
                             continue;
                         }
@@ -1904,7 +1887,7 @@ impl Panel {
         let f = l.flick;
         let active = self.tabs.active_index();
         let renaming = self.renaming();
-        let labels = self.tabs.labels();
+        let labels: Vec<String> = self.tabs.labels().collect();
         let label_baseline = self.centred_baseline(
             l.tabs.first().map_or(0.0, |r| r.y),
             TAB_HEIGHT,
@@ -1970,8 +1953,8 @@ impl Panel {
 }
 
 impl Panel {
-    fn draw_menu(&mut self, c: &mut Canvas, now: Instant) {
-        let Some(menu) = self.menu_rect(now) else {
+    fn draw_menu(&mut self, c: &mut Canvas, l: &Layout) {
+        let Some(menu) = self.menu_rect_in(l.panel) else {
             return;
         };
         let hover = self.pointer;
@@ -2027,10 +2010,29 @@ impl Panel {
     }
 }
 
+/// Sizes a session to `size`, starting it first if it has not run yet.
+fn fit_session(
+    s: &mut Session,
+    size: GridSize,
+    cell_px: (u16, u16),
+    spawner: Spawner,
+    shell: &str,
+) {
+    s.resize(size, cell_px);
+    if !s.started() {
+        match spawner {
+            Spawner::Pty => s.start(size, cell_px, shell),
+            Spawner::Headless => s.start_headless(size),
+        }
+    }
+}
+
 struct VisibleCell {
     col: usize,
     row: usize,
-    chars: Vec<char>,
+    c: char,
+    /// Combining characters drawn over `c`.
+    zerowidth: Vec<char>,
     fg: Rgb,
     bg: Rgb,
     flags: Flags,
