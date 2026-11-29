@@ -104,13 +104,20 @@ impl Radii {
 /// Control-point distance for a cubic approximation of a quarter circle.
 const K: f32 = 0.552_284_8;
 
+/// A clip rectangle in absolute logical coordinates: x, y, w, h.
+type Clip = (f64, f64, f64, f64);
+
 pub struct Canvas<'a> {
     pub pixmap: &'a mut Pixmap,
     pub scale: f64,
     /// Logical offset added to every coordinate.
     origin: (f64, f64),
     /// Logical clip rectangle, if any.
-    clip: Option<(f64, f64, f64, f64)>,
+    clip: Option<Clip>,
+    /// The mask for the last clip a path was filled under. A mask covers the
+    /// whole pixmap, so building one per shape (every tab, every menu entry)
+    /// would cost far more than the shapes themselves.
+    mask: Option<(Clip, tiny_skia::Mask)>,
 }
 
 #[allow(
@@ -124,6 +131,7 @@ impl<'a> Canvas<'a> {
             scale,
             origin: (0.0, 0.0),
             clip: None,
+            mask: None,
         }
     }
 
@@ -135,6 +143,7 @@ impl<'a> Canvas<'a> {
             scale,
             origin,
             clip: None,
+            mask: None,
         }
     }
 
@@ -178,10 +187,24 @@ impl<'a> Canvas<'a> {
         r
     }
 
-    fn mask(&self) -> Option<tiny_skia::Mask> {
-        let (x, y, w, h) = self.clip?;
-        let mut mask = tiny_skia::Mask::new(self.pixmap.width(), self.pixmap.height())?;
-        let s = self.scale as f32;
+    /// Fills `path` (device coordinates) under the current clip.
+    fn fill_device_path(&mut self, path: &tiny_skia::Path, color: Rgba, rule: FillRule) {
+        let mask = match self.clip {
+            None => None,
+            Some(clip) => {
+                if self.mask.as_ref().is_none_or(|(c, _)| *c != clip) {
+                    self.mask = Self::build_mask(self.pixmap, self.scale, clip).map(|m| (clip, m));
+                }
+                self.mask.as_ref().map(|(_, m)| m)
+            }
+        };
+        self.pixmap
+            .fill_path(path, &color.paint(), rule, Transform::identity(), mask);
+    }
+
+    fn build_mask(pixmap: &Pixmap, scale: f64, (x, y, w, h): Clip) -> Option<tiny_skia::Mask> {
+        let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height())?;
+        let s = scale as f32;
         if let Some(rect) = Rect::from_xywh(x as f32 * s, y as f32 * s, w as f32 * s, h as f32 * s)
         {
             mask.fill_path(
@@ -213,47 +236,46 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn fill_rect(&mut self, x: f64, y: f64, w: f64, h: f64, color: Rgba) {
-        if color.a <= 0.0 || w <= 0.0 || h <= 0.0 {
+        let s = self.scale;
+        let (l, t) = ((x + self.origin.0) * s, (y + self.origin.1) * s);
+        self.fill_device_rect(l, t, l + w * s, t + h * s, color);
+    }
+
+    /// A rectangle snapped to whole device pixels: cell backgrounds, so
+    /// adjacent cells meet without anti-aliased seams.
+    pub fn fill_rect_snapped(&mut self, x: f64, y: f64, w: f64, h: f64, color: Rgba) {
+        let s = self.scale;
+        let (ax, ay) = (x + self.origin.0, y + self.origin.1);
+        self.fill_device_rect(
+            (ax * s).round(),
+            (ay * s).round(),
+            ((ax + w) * s).round(),
+            ((ay + h) * s).round(),
+            color,
+        );
+    }
+
+    /// Fills device-pixel edges `l, t, r, b`, clipped geometrically: a mask
+    /// per cell would be costly.
+    fn fill_device_rect(&mut self, mut l: f64, mut t: f64, mut r: f64, mut b: f64, color: Rgba) {
+        if color.a <= 0.0 {
             return;
         }
-        let s = self.scale;
-        let (mut l, mut t) = (x + self.origin.0, y + self.origin.1);
-        let (mut r, mut b) = (l + w, t + h);
-        // Rectangles clip geometrically; a mask per cell would be costly.
         if let Some((cx, cy, cw, ch)) = self.clip {
-            l = l.max(cx);
-            t = t.max(cy);
-            r = r.min(cx + cw);
-            b = b.min(cy + ch);
+            let s = self.scale;
+            l = l.max(cx * s);
+            t = t.max(cy * s);
+            r = r.min((cx + cw) * s);
+            b = b.min((cy + ch) * s);
         }
         if r <= l || b <= t {
             return;
         }
-        let Some(rect) = Rect::from_ltrb(
-            (l * s) as f32,
-            (t * s) as f32,
-            (r * s) as f32,
-            (b * s) as f32,
-        ) else {
+        let Some(rect) = Rect::from_ltrb(l as f32, t as f32, r as f32, b as f32) else {
             return;
         };
         self.pixmap
             .fill_rect(rect, &color.paint(), Transform::identity(), None);
-    }
-
-    /// A rectangle snapped outward to whole device pixels: cell backgrounds,
-    /// so adjacent cells meet without anti-aliased seams.
-    pub fn fill_rect_snapped(&mut self, x: f64, y: f64, w: f64, h: f64, color: Rgba) {
-        let s = self.scale;
-        let (ax, ay) = (x + self.origin.0, y + self.origin.1);
-        let l = (ax * s).round();
-        let t = (ay * s).round();
-        let r = ((ax + w) * s).round();
-        let b = ((ay + h) * s).round();
-        let saved = self.origin;
-        self.origin = (0.0, 0.0);
-        self.fill_rect(l / s, t / s, (r - l) / s, (b - t) / s, color);
-        self.origin = saved;
     }
 
     pub fn fill_round_rect(&mut self, x: f64, y: f64, w: f64, h: f64, radii: Radii, color: Rgba) {
@@ -313,14 +335,7 @@ impl<'a> Canvas<'a> {
         }
         pb.close();
         let Some(path) = pb.finish() else { return };
-        let mask = self.mask();
-        self.pixmap.fill_path(
-            &path,
-            &color.paint(),
-            FillRule::Winding,
-            Transform::identity(),
-            mask.as_ref(),
-        );
+        self.fill_device_path(&path, color, FillRule::Winding);
     }
 
     /// Fills an arbitrary path given in logical coordinates.
@@ -336,14 +351,7 @@ impl<'a> Canvas<'a> {
             (self.origin.0 as f32, self.origin.1 as f32),
         );
         let Some(path) = pb.finish() else { return };
-        let mask = self.mask();
-        self.pixmap.fill_path(
-            &path,
-            &color.paint(),
-            FillRule::EvenOdd,
-            Transform::identity(),
-            mask.as_ref(),
-        );
+        self.fill_device_path(&path, color, FillRule::EvenOdd);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -366,33 +374,39 @@ impl<'a> Canvas<'a> {
             return false;
         };
         let (cl, ct, cr, cb) = self.device_clip();
+        // The part of the bitmap inside the clip, so the loops below touch
+        // only pixels that are drawn and need no per-pixel bounds checks.
+        let (x0, y0) = (pen + bitmap.left, baseline + bitmap.top);
+        let (bw, bh) = (bitmap.width as i32, bitmap.height as i32);
+        let cols = (cl - x0).max(0)..(cr - x0).min(bw);
+        let rows = (ct - y0).max(0)..(cb - y0).min(bh);
+        if cols.is_empty() || rows.is_empty() {
+            return true;
+        }
         let alpha = color.a.clamp(0.0, 1.0);
-        let width = self.pixmap.width() as i32;
+        let stride = self.pixmap.width() as usize * 4;
         let data = self.pixmap.data_mut();
-        for gy in 0..bitmap.height as i32 {
-            let py = baseline + bitmap.top + gy;
-            if py < ct || py >= cb {
-                continue;
-            }
-            for gx in 0..bitmap.width as i32 {
-                let px = pen + bitmap.left + gx;
-                if px < cl || px >= cr {
-                    continue;
-                }
-                let cov = bitmap.coverage[(gy * bitmap.width as i32 + gx) as usize];
+        let (c0, c1) = (cols.start as usize, cols.end as usize);
+        for gy in rows {
+            let src_row = gy as usize * bitmap.width as usize;
+            let coverage = &bitmap.coverage[src_row + c0..src_row + c1];
+            let dst_row = (y0 + gy) as usize * stride + (x0 + cols.start) as usize * 4;
+            let (dst, _) = data[dst_row..dst_row + coverage.len() * 4].as_chunks_mut::<4>();
+            for (&cov, px) in coverage.iter().zip(dst) {
                 if cov == 0 {
                     continue;
                 }
                 let a = f32::from(cov) / 255.0 * alpha;
-                let i = ((py * width + px) * 4) as usize;
                 // Source-over onto premultiplied RGBA.
                 let inv = 1.0 - a;
                 let blend =
                     |src: u8, dst: u8| (f32::from(src) * a + f32::from(dst) * inv).round() as u8;
-                data[i] = blend(color.r, data[i]);
-                data[i + 1] = blend(color.g, data[i + 1]);
-                data[i + 2] = blend(color.b, data[i + 2]);
-                data[i + 3] = ((a + f32::from(data[i + 3]) / 255.0 * inv) * 255.0).round() as u8;
+                *px = [
+                    blend(color.r, px[0]),
+                    blend(color.g, px[1]),
+                    blend(color.b, px[2]),
+                    ((a + f32::from(px[3]) / 255.0 * inv) * 255.0).round() as u8,
+                ];
             }
         }
         true
@@ -411,21 +425,25 @@ impl<'a> Canvas<'a> {
         thin: f64,
         color: Rgba,
     ) -> bool {
-        let Some((left, up, right, down, heavy)) = box_segments(c) else {
+        let Some(arms) = BoxArms::of(c) else {
             return false;
         };
-        let t = if heavy { thin * 2.0 } else { thin };
+        let t = if arms.has(BoxArms::HEAVY) {
+            thin * 2.0
+        } else {
+            thin
+        };
         let (cx, cy) = (x + (w - t) / 2.0, y + (h - t) / 2.0);
-        if left {
+        if arms.has(BoxArms::LEFT) {
             self.fill_rect_snapped(x, cy, cx + t - x, t, color);
         }
-        if right {
+        if arms.has(BoxArms::RIGHT) {
             self.fill_rect_snapped(cx, cy, x + w - cx, t, color);
         }
-        if up {
+        if arms.has(BoxArms::UP) {
             self.fill_rect_snapped(cx, y, t, cy + t - y, color);
         }
-        if down {
+        if arms.has(BoxArms::DOWN) {
             self.fill_rect_snapped(cx, cy, t, y + h - cy, color);
         }
         true
@@ -461,33 +479,52 @@ pub fn rgba_to_argb8888(src: &[u8], dst: &mut [u8]) {
     }
 }
 
-/// (left, up, right, down, heavy) arms of a box-drawing character.
-#[allow(clippy::many_single_char_names, reason = "l, u, r, d: the four arms")]
-fn box_segments(c: char) -> Option<(bool, bool, bool, bool, bool)> {
-    let (l, u, r, d, heavy) = match c {
-        '─' => (1, 0, 1, 0, 0),
-        '━' => (1, 0, 1, 0, 1),
-        '│' => (0, 1, 0, 1, 0),
-        '┃' => (0, 1, 0, 1, 1),
-        '┌' | '╭' => (0, 0, 1, 1, 0),
-        '┏' => (0, 0, 1, 1, 1),
-        '┐' | '╮' => (1, 0, 0, 1, 0),
-        '┓' => (1, 0, 0, 1, 1),
-        '└' | '╰' => (0, 1, 1, 0, 0),
-        '┗' => (0, 1, 1, 0, 1),
-        '┘' | '╯' => (1, 1, 0, 0, 0),
-        '┛' => (1, 1, 0, 0, 1),
-        '├' => (0, 1, 1, 1, 0),
-        '┣' => (0, 1, 1, 1, 1),
-        '┤' => (1, 1, 0, 1, 0),
-        '┫' => (1, 1, 0, 1, 1),
-        '┬' => (1, 0, 1, 1, 0),
-        '┳' => (1, 0, 1, 1, 1),
-        '┴' => (1, 1, 1, 0, 0),
-        '┻' => (1, 1, 1, 0, 1),
-        '┼' => (1, 1, 1, 1, 0),
-        '╋' => (1, 1, 1, 1, 1),
-        _ => return None,
-    };
-    Some((l == 1, u == 1, r == 1, d == 1, heavy == 1))
+/// Which arms of a box-drawing character are drawn, and how thick: a set
+/// of the flags below.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BoxArms(u8);
+
+impl BoxArms {
+    const LEFT: u8 = 1;
+    const UP: u8 = 1 << 1;
+    const RIGHT: u8 = 1 << 2;
+    const DOWN: u8 = 1 << 3;
+    const HEAVY: u8 = 1 << 4;
+
+    fn has(self, flag: u8) -> bool {
+        self.0 & flag != 0
+    }
+
+    fn of(c: char) -> Option<Self> {
+        const L: u8 = BoxArms::LEFT;
+        const U: u8 = BoxArms::UP;
+        const R: u8 = BoxArms::RIGHT;
+        const D: u8 = BoxArms::DOWN;
+        const HEAVY: u8 = BoxArms::HEAVY;
+        Some(Self(match c {
+            '─' => L | R,
+            '━' => L | R | HEAVY,
+            '│' => U | D,
+            '┃' => U | D | HEAVY,
+            '┌' | '╭' => R | D,
+            '┏' => R | D | HEAVY,
+            '┐' | '╮' => L | D,
+            '┓' => L | D | HEAVY,
+            '└' | '╰' => U | R,
+            '┗' => U | R | HEAVY,
+            '┘' | '╯' => L | U,
+            '┛' => L | U | HEAVY,
+            '├' => U | R | D,
+            '┣' => U | R | D | HEAVY,
+            '┤' => L | U | D,
+            '┫' => L | U | D | HEAVY,
+            '┬' => L | R | D,
+            '┳' => L | R | D | HEAVY,
+            '┴' => L | U | R,
+            '┻' => L | U | R | HEAVY,
+            '┼' => L | U | R | D,
+            '╋' => L | U | R | D | HEAVY,
+            _ => return None,
+        }))
+    }
 }
