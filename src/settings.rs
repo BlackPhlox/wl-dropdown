@@ -179,9 +179,12 @@ impl Layer<'_> {
 fn is_colour_key(key: &str) -> bool {
     key == KEY_FOREGROUND
         || key == KEY_BACKGROUND
-        || key
-            .strip_prefix("color")
-            .is_some_and(|n| (0..16).any(|i| n == i.to_string()))
+        || key.strip_prefix("color").is_some_and(|n| {
+            // Exactly "0" to "15": no sign, no leading zero.
+            let canonical =
+                n.bytes().all(|b| b.is_ascii_digit()) && (n == "0" || !n.starts_with('0'));
+            canonical && n.parse::<u8>().is_ok_and(|i| i < 16)
+        })
 }
 
 pub fn ansi_key(index: usize) -> String {
@@ -266,37 +269,32 @@ impl Settings {
         ]
     }
 
-    fn layers(&self) -> Vec<Layer<'_>> {
-        let mut out = Vec::with_capacity(4);
-        for (i, (src, file)) in self.file_layers().into_iter().enumerate() {
-            out.push(Layer::File(src, file));
-            if Some(i) == self.scheme_owner && !self.scheme.is_empty() {
-                out.push(Layer::Scheme(&self.scheme));
-            }
-        }
-        out
+    /// The lookup order, most important first. Every resolved key walks it,
+    /// so it is built lazily rather than collected.
+    fn layers(&self) -> impl Iterator<Item = Layer<'_>> {
+        let scheme = (!self.scheme.is_empty()).then_some(&self.scheme);
+        self.file_layers()
+            .into_iter()
+            .enumerate()
+            .flat_map(move |(i, (src, file))| {
+                let scheme = scheme.filter(|_| Some(i) == self.scheme_owner);
+                std::iter::once(Layer::File(src, file)).chain(scheme.map(Layer::Scheme))
+            })
     }
 
     fn resolve_raw(&self, key: &str) -> Option<Value> {
         self.layers()
-            .iter()
             .find(|l| l.contains(key))
             .and_then(|l| l.value(key))
     }
     fn resolve_f64(&self, key: &str, builtin: f64) -> f64 {
-        self.layers()
-            .iter()
-            .find_map(|l| l.f64(key))
-            .unwrap_or(builtin)
+        self.layers().find_map(|l| l.f64(key)).unwrap_or(builtin)
     }
     fn resolve_i32(&self, key: &str, builtin: i32) -> i32 {
-        self.layers()
-            .iter()
-            .find_map(|l| l.i32(key))
-            .unwrap_or(builtin)
+        self.layers().find_map(|l| l.i32(key)).unwrap_or(builtin)
     }
     fn resolve_colour(&self, key: &str) -> Option<Rgb> {
-        self.layers().iter().find_map(|l| l.colour(key))
+        self.layers().find_map(|l| l.colour(key))
     }
     fn resolve_text(&self, key: &str, builtin: &str) -> String {
         // An unquoted "a, b" reads back as a list; join it again so every
@@ -387,7 +385,6 @@ impl Settings {
         }
         let colour = is_colour_key(key);
         self.layers()
-            .iter()
             .find(|l| {
                 if colour {
                     l.colour(key).is_some()
@@ -395,18 +392,18 @@ impl Settings {
                     l.contains(key)
                 }
             })
-            .map_or(Source::Builtin, Layer::source)
+            .map_or(Source::Builtin, |l| l.source())
     }
 
     /// Drops this key's user override so it follows the lower layers again.
     /// This is how "stop customising, follow the desktop theme" is expressed;
     /// there is no separate follow/don't-follow flag to keep in sync.
     pub fn clear_override(&mut self, key: &str) {
-        let pending = self.dirty.iter().position(|k| *k == key).is_some();
+        // A pending write for this key is now moot.
+        let pending = self.dirty.remove(key);
         if !pending && !self.user.contains(key) {
             return;
         }
-        self.dirty.retain(|k| *k != key); // a pending write for this key is now moot
         self.flush(); // anything else pending must not be lost by the re-read
         self.user.remove(key);
         self.write_user();
@@ -913,6 +910,8 @@ mod tests {
         assert!(is_colour_key("color0"));
         assert!(is_colour_key("color15"));
         assert!(!is_colour_key("color16"));
+        assert!(!is_colour_key("color01"));
+        assert!(!is_colour_key("color+1"));
         assert!(!is_colour_key("colorScheme"));
     }
 }

@@ -330,29 +330,25 @@ impl Fonts {
         {
             return Some(4 + i as u16);
         }
-        let library = self.library.clone();
-        let mut i = 0;
-        while i < self.fallback_ids.len() {
-            let id = self.fallback_ids[i];
-            let covers = library
+        let library = &self.library;
+        let covering = self.fallback_ids.iter().position(|&id| {
+            library
                 .db
                 .with_face_data(id, |data, index| {
                     ab_glyph::FontRef::try_from_slice_and_index(data, index)
                         .is_ok_and(|f| f.glyph_id(c).0 != 0)
                 })
-                .unwrap_or(false);
-            if covers {
-                self.fallback_ids.remove(i);
-                let font = library.load(id)?;
-                self.fallbacks.push(Face {
-                    font,
-                    fake_bold: false,
-                });
-                return Some(4 + self.fallbacks.len() as u16 - 1);
-            }
-            i += 1;
-        }
-        None
+                .unwrap_or(false)
+        })?;
+        // A face is only ever checked until it is loaded, so it leaves the
+        // candidates whether or not loading it works.
+        let id = self.fallback_ids.remove(covering);
+        let font = library.load(id)?;
+        self.fallbacks.push(Face {
+            font,
+            fake_bold: false,
+        });
+        Some(4 + self.fallbacks.len() as u16 - 1)
     }
 
     /// Horizontal advance of `text` at `px_em`, in the same pixels.

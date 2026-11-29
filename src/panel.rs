@@ -918,13 +918,9 @@ impl Panel {
 
     /// (total lines, visible lines, position from top).
     fn scroll_state(&self) -> (f64, f64, f64) {
-        let s = self.tabs.active();
-        let rows = s.size().rows as f64;
-        if s.alt_screen() {
-            return (rows, rows, 0.0);
-        }
-        let history = s.history_size() as f64;
-        (rows + history, rows, history - s.display_offset() as f64)
+        let (rows, history, offset) = self.tabs.active().scroll_state();
+        let (rows, history) = (rows as f64, history as f64);
+        (rows + history, rows, history - offset as f64)
     }
 
     #[allow(clippy::float_cmp, reason = "the target is one of two constants")]
