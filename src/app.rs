@@ -20,7 +20,7 @@
 use std::io::Read;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixListener;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use alacritty_terminal::event::Event as TermEvent;
@@ -105,6 +105,20 @@ struct Mapped {
     frame_pending: bool,
 }
 
+impl Drop for Mapped {
+    /// The extension objects go before the surface they belong to, which
+    /// `layer` takes with it. Whether the surface was hidden or the
+    /// compositor closed it, nothing is left behind.
+    fn drop(&mut self) {
+        if let Some(v) = &self.viewport {
+            v.destroy();
+        }
+        if let Some(f) = &self.fractional {
+            f.destroy();
+        }
+    }
+}
+
 struct App {
     conn: Connection,
     qh: QueueHandle<App>,
@@ -129,6 +143,9 @@ struct App {
     copy_source: Option<(CopyPasteSource, String)>,
 
     surface: Option<Mapped>,
+    /// The panel's pixels, kept between frames so a frame of the same size
+    /// (every frame but the first after a resize) allocates nothing.
+    frame: Option<Pixmap>,
     /// Integer scale from the compositor, used without fractional scaling.
     int_scale: i32,
     /// Preferred scale ×120, from `wp_fractional_scale_v1`.
@@ -227,9 +244,8 @@ pub fn run(request: &[u8]) -> Result<(), String> {
 
     // Session events arrive from reader threads.
     let (tx, rx): (channel::Sender<SessionMsg>, Channel<SessionMsg>) = channel::channel();
-    let tx = Mutex::new(tx);
     let sink: EventSink = Arc::new(move |id, e| {
-        let _ = tx.lock().unwrap().send((id, e));
+        let _ = tx.send((id, e));
     });
     event_loop
         .handle()
@@ -285,6 +301,7 @@ pub fn run(request: &[u8]) -> Result<(), String> {
         cursor: None,
         copy_source: None,
         surface: None,
+        frame: None,
         int_scale: 1,
         fractional_scale: None,
         settings,
@@ -452,15 +469,8 @@ impl App {
     }
 
     fn unmap(&mut self) {
-        if let Some(m) = self.surface.take() {
-            if let Some(v) = m.viewport {
-                v.destroy();
-            }
-            if let Some(f) = m.fractional {
-                f.destroy();
-            }
-            drop(m.layer);
-        }
+        self.surface = None;
+        self.frame = None;
         self.fractional_scale = None;
         self.cursor = None;
         self.panel.pointer_leave();
@@ -534,15 +544,23 @@ impl App {
         let x1 = ((p.right() * scale).ceil() as u32).min(bw);
         let y1 = ((p.bottom() * scale).ceil().max(0.0) as u32).min(bh);
         if x1 > x0 && y1 > y0 {
-            if let Some(mut pixmap) = Pixmap::new(x1 - x0, y1 - y0) {
-                {
-                    let mut c = Canvas::with_origin(
-                        &mut pixmap,
-                        scale,
-                        (-f64::from(x0) / scale, -f64::from(y0) / scale),
-                    );
-                    self.panel.render(&mut c, now);
-                }
+            let size = (x1 - x0, y1 - y0);
+            if self
+                .frame
+                .as_ref()
+                .is_none_or(|p| (p.width(), p.height()) != size)
+            {
+                self.frame = Pixmap::new(size.0, size.1);
+            }
+            if let Some(pixmap) = &mut self.frame {
+                // `render` clears the canvas first, so the last frame's
+                // pixels do not leak into this one.
+                let mut c = Canvas::with_origin(
+                    pixmap,
+                    scale,
+                    (-f64::from(x0) / scale, -f64::from(y0) / scale),
+                );
+                self.panel.render(&mut c, now);
                 let row = ((x1 - x0) * 4) as usize;
                 for (i, src) in pixmap.data().chunks_exact(row).enumerate() {
                     let off = ((y0 as usize + i) * bw as usize + x0 as usize) * 4;
@@ -583,8 +601,7 @@ impl App {
     fn paste(&mut self) {
         // Our own selection needs no round trip through the compositor.
         if let Some((_, text)) = &self.copy_source {
-            let text = text.clone();
-            self.panel.paste(&text);
+            self.panel.paste(text);
             return;
         }
         let Some(offer) = self
@@ -909,12 +926,6 @@ impl PointerHandler for App {
                 continue;
             }
             let (x, y) = event.position;
-            let button = |b: u32| match b {
-                BTN_LEFT => Some(PointerButton::Left),
-                BTN_RIGHT => Some(PointerButton::Right),
-                BTN_MIDDLE => Some(PointerButton::Middle),
-                _ => None,
-            };
             match event.kind {
                 PointerEventKind::Enter { .. } => {
                     self.cursor = None; // the compositor reset it
@@ -926,12 +937,12 @@ impl PointerHandler for App {
                     button: b, serial, ..
                 } => {
                     self.last_serial = serial;
-                    if let Some(b) = button(b) {
+                    if let Some(b) = pointer_button(b) {
                         self.panel.pointer_press(b, x, y, mods, now);
                     }
                 }
                 PointerEventKind::Release { button: b, .. } => {
-                    if let Some(b) = button(b) {
+                    if let Some(b) = pointer_button(b) {
                         self.panel.pointer_release(b, x, y, mods, now);
                     }
                 }
@@ -942,6 +953,16 @@ impl PointerHandler for App {
                 }
             }
         }
+    }
+}
+
+/// The panel's name for a Linux input button code.
+fn pointer_button(code: u32) -> Option<PointerButton> {
+    match code {
+        BTN_LEFT => Some(PointerButton::Left),
+        BTN_RIGHT => Some(PointerButton::Right),
+        BTN_MIDDLE => Some(PointerButton::Middle),
+        _ => None,
     }
 }
 
