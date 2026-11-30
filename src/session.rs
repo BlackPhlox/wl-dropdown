@@ -422,6 +422,17 @@ impl Session {
 
     // ── Scrollback ──────────────────────────────────────────────────
 
+    /// The scrollbar's inputs in one lock: (screen rows, history lines,
+    /// lines scrolled back). The alternate screen has no history.
+    pub fn scroll_state(&self) -> (usize, usize, usize) {
+        let term = self.term.lock();
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return (self.size.rows, 0, 0);
+        }
+        let grid = term.grid();
+        (self.size.rows, grid.history_size(), grid.display_offset())
+    }
+
     pub fn history_size(&self) -> usize {
         self.term.lock().grid().history_size()
     }
