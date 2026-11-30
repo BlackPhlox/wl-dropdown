@@ -63,10 +63,15 @@ CONF
     unset WAYLAND_DISPLAY DISPLAY
     sway -c "$work/$name/sway.conf" >"$out/$name.sway.log" 2>&1 &
     sway_pid=$!
-    for _ in $(seq 50); do
+    for _ in $(seq 150); do
         [[ -S "$runtime/wayland-1" ]] && break
         sleep 0.1
     done
+    if [[ ! -S "$runtime/wayland-1" ]]; then
+        echo "$name: sway did not start; its log follows" >&2
+        cat "$out/$name.sway.log" >&2
+        exit 1
+    fi
     export WAYLAND_DISPLAY=wayland-1
 
     # Deterministic output; the cursor is hidden so its blink cannot race
@@ -77,24 +82,55 @@ CONF
         for c in 41 42 43 44 45 46 47; do printf "\033[${c}m    \033[0m"; done; printf "\n"
         printf "\033[1mbold\033[0m \033[3mitalic\033[0m \033[4munderline\033[0m \033[7minverse\033[0m\n"
         exec sleep 600' >"$out/$name.app.log" 2>&1 &
-    sleep 2
-    grim -o HEADLESS-1 "$out/$name.png"
+
+    # How long the first frame takes depends on the machine: a cold CI
+    # runner can need several seconds to load fonts and start the shell. A
+    # fixed sleep either wastes time or races, so poll instead: compare
+    # until the screen matches, or (when updating) until it stops changing.
+    reference="$root/tests/e2e/$name.png"
+    sleep 1
+    result=differs
+    for attempt in $(seq 20); do
+        grim -o HEADLESS-1 "$out/$name.png"
+        if [[ $update == 1 ]]; then
+            if [[ -f "$out/$name.prev.png" ]] && cmp -s "$out/$name.png" "$out/$name.prev.png"; then
+                result=stable
+                break
+            fi
+            cp "$out/$name.png" "$out/$name.prev.png"
+        elif [[ ! -f "$reference" ]]; then
+            result=missing
+            break
+        elif "$snap" diff "$out/$name.png" "$reference" --out "$out/$name.diff.png" --tolerance 24 \
+                >"$out/$name.diff.log" 2>&1; then
+            result=ok
+            break
+        fi
+        sleep 0.5
+    done
+    [[ -f "$out/$name.diff.log" ]] && cat "$out/$name.diff.log"
     kill "$sway_pid" 2>/dev/null || true
     wait "$sway_pid" 2>/dev/null || true
     sway_pid=
 
-    reference="$root/tests/e2e/$name.png"
-    if [[ $update == 1 ]]; then
+    case $result in
+    stable)
         cp "$out/$name.png" "$reference"
         echo "updated $reference"
-    elif [[ ! -f "$reference" ]]; then
+        ;;
+    ok) echo "$name: ok (attempt $attempt)" ;;
+    missing)
         echo "$name: no reference; run with --update to create $reference" >&2
         status=1
-    elif "$snap" diff "$out/$name.png" "$reference" --out "$out/$name.diff.png" --tolerance 24; then
-        echo "$name: ok"
-    else
+        ;;
+    *)
         echo "$name: differs; see $out/$name.png and $out/$name.diff.png" >&2
+        echo "--- $name: wl-dropdown log" >&2
+        cat "$out/$name.app.log" >&2
+        echo "--- $name: sway log (last 30 lines)" >&2
+        tail -n 30 "$out/$name.sway.log" >&2
         status=1
-    fi
+        ;;
+    esac
 done
 exit $status
