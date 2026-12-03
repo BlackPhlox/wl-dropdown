@@ -10,9 +10,12 @@
 //!   exclusive zones, so the terminal sits flush under a bar with no
 //!   configured offset, and — since a surface is clipped to itself — the
 //!   panel appears to roll out from under the bar.
-//! - **Keyboard interactivity is exclusive.** Under focus-follows-mouse an
-//!   on-demand surface loses the keyboard the moment the pointer drifts off
-//!   it. Compositor keybinds still take priority, so the toggle works.
+//! - **Keyboard interactivity is on-demand.** The compositor focuses the
+//!   surface when it maps and when it is clicked, but anything that asks for
+//!   exclusive focus, such as a shell's launcher, can take the keyboard away.
+//!   Exclusive interactivity would pin focus to the terminal for as long as
+//!   it is open. Since the surface spans the output, focus-follows-mouse has
+//!   nowhere to move the pointer that would steal focus back.
 //!
 //! Hiding destroys the layer surface; showing creates a new one, which the
 //! compositor places on the focused output.
@@ -455,7 +458,7 @@ impl App {
         );
         layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
         layer.set_exclusive_zone(0);
-        layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
         layer.set_size(0, 0);
         layer.commit();
         self.surface = Some(Mapped {
@@ -474,6 +477,7 @@ impl App {
         self.fractional_scale = None;
         self.cursor = None;
         self.panel.pointer_leave();
+        self.panel.set_focused(false, Instant::now());
     }
 
     fn update_cursor(&mut self, now: Instant) {
@@ -857,6 +861,7 @@ impl KeyboardHandler for App {
         _: &[Keysym],
     ) {
         self.last_serial = serial;
+        self.panel.set_focused(true, Instant::now());
     }
     fn leave(
         &mut self,
@@ -866,6 +871,7 @@ impl KeyboardHandler for App {
         _: &wl_surface::WlSurface,
         _: u32,
     ) {
+        self.panel.set_focused(false, Instant::now());
     }
     fn press_key(
         &mut self,
