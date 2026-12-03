@@ -336,6 +336,9 @@ pub struct Panel {
     wheel_remainder: f64,
 
     pending_grid: Option<(GridSize, Instant)>,
+    /// Whether the surface holds keyboard focus. Unfocused, the cursor is a
+    /// steady hollow box, as in most terminals.
+    focused: bool,
     cursor_on: bool,
     next_blink: Instant,
     effects: Vec<Effect>,
@@ -387,6 +390,7 @@ impl Panel {
             autoscroll: None,
             wheel_remainder: 0.0,
             pending_grid: None,
+            focused: true,
             cursor_on: true,
             next_blink: now + BLINK,
             effects: Vec::new(),
@@ -455,7 +459,7 @@ impl Panel {
             self.controller.deadline(),
             self.pending_grid.map(|(_, t)| t),
             self.autoscroll.map(|(_, t)| t),
-            self.controller.mapped().then_some(self.next_blink),
+            (self.focused && self.controller.mapped()).then_some(self.next_blink),
         ]
         .into_iter()
         .flatten()
@@ -534,7 +538,7 @@ impl Panel {
         if was_mapped != self.controller.mapped() {
             self.dirty = true;
         }
-        if now >= self.next_blink {
+        if self.focused && now >= self.next_blink {
             self.cursor_on = !self.cursor_on;
             self.next_blink = now + BLINK;
             self.dirty = true;
@@ -1208,6 +1212,28 @@ impl Panel {
 
     // ── Pointer input ───────────────────────────────────────────────
 
+    /// Keyboard focus arrived or left. Programs that asked for focus
+    /// reporting (`CSI ? 1004 h`) are told, so editors can react.
+    pub fn set_focused(&mut self, focused: bool, now: Instant) {
+        if self.focused == focused {
+            return;
+        }
+        self.focused = focused;
+        // Restart the blink, so the cursor is solid the moment focus returns.
+        self.cursor_on = true;
+        self.next_blink = now + BLINK;
+        self.dirty = true;
+        let session = self.tabs.active();
+        if session
+            .term()
+            .lock()
+            .mode()
+            .contains(TermMode::FOCUS_IN_OUT)
+        {
+            session.write(if focused { &b"\x1b[I"[..] } else { b"\x1b[O" });
+        }
+    }
+
     pub fn pointer_leave(&mut self) {
         self.pointer = None;
         self.dirty = true;
@@ -1687,7 +1713,8 @@ impl Panel {
         let px_em = pt_to_px(self.values.font_size);
         let default_bg = self.palette.background;
         let default_fg = self.palette.foreground;
-        let cursor_on = self.cursor_on;
+        let cursor_on = self.cursor_on || !self.focused;
+        let focused = self.focused;
 
         let Visible {
             cells,
@@ -1776,13 +1803,13 @@ impl Panel {
                 }
             }
             if let Some((row, col)) = cursor {
-                c.fill_rect(
+                let cell = RectF::new(
                     origin_x + col as f64 * m.width,
                     origin_y + f64::from(row) * m.height,
                     m.width,
                     m.height,
-                    Rgba::with_alpha(default_fg, CURSOR_ALPHA),
                 );
+                draw_cursor(c, cell, Rgba::with_alpha(default_fg, CURSOR_ALPHA), focused);
             }
         });
     }
@@ -1834,7 +1861,7 @@ impl Panel {
         }
         let cursor_x = text_x + prefix(cursor);
         let edit_w = r.w - TAB_CLOSE_W - TAB_PAD;
-        let cursor_on = self.cursor_on;
+        let cursor_on = self.cursor_on && self.focused;
         c.clipped(text_x, r.y, edit_w + 1.0, r.h, |c| {
             c.draw_text(
                 &mut self.fonts,
@@ -2032,6 +2059,19 @@ struct VisibleCell {
     fg: Rgb,
     bg: Rgb,
     flags: Flags,
+}
+
+/// A block when focused; a hollow box, like most terminals, when not.
+fn draw_cursor(c: &mut Canvas, cell: RectF, color: Rgba, focused: bool) {
+    let RectF { x, y, w, h } = cell;
+    if focused {
+        c.fill_rect(x, y, w, h, color);
+    } else {
+        c.fill_rect(x, y, w, 1.0, color);
+        c.fill_rect(x, y + h - 1.0, w, 1.0, color);
+        c.fill_rect(x, y + 1.0, 1.0, h - 2.0, color);
+        c.fill_rect(x + w - 1.0, y + 1.0, 1.0, h - 2.0, color);
+    }
 }
 
 /// Selection ends are (viewport row, column), rows possibly off screen.

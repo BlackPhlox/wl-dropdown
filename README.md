@@ -56,13 +56,15 @@ Two details of the surface are load-bearing:
   edges with an exclusive zone of `0` makes the compositor size the surface to
   the output *minus* everyone else's exclusive zones, which is why the terminal
   sits flush under a bar with no configured offset.
-- **Keyboard interactivity is exclusive.** Under focus-follows-mouse, an
-  on-demand surface loses the keyboard the moment the pointer drifts off it.
-  Exclusive keeps input here while the terminal is mapped. Compositor keybinds
-  still take priority, so the toggle works.
+- **Keyboard interactivity is on-demand.** The compositor focuses the
+  terminal when it opens and whenever it is clicked, but a launcher or other
+  overlay that asks for exclusive focus can take the keyboard while the
+  terminal stays open. Unfocused, the cursor turns into a steady hollow box,
+  and programs that enabled focus reporting get `CSI I` / `CSI O`. Because the
+  surface spans the output, focus-follows-mouse has nowhere to drift to.
 
-The consequence is that the dropdown is **modal**: while it is open, clicks
-outside it dismiss it, and typing goes to the terminal.
+The consequence is that clicks outside the terminal dismiss it, and typing
+goes to it unless another overlay has claimed the keyboard.
 
 ## 📦 Installation
 
